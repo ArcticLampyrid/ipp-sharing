@@ -6,7 +6,7 @@ use crate::attr::print_color_mode::PrintColorMap;
 use crate::attr::printer_resolution::all_supported_resolution_by_win;
 use crate::attr::sides::JobSidesMap;
 use crate::config::{DeviceConfig, OneOrMany, ServerConfig};
-use crate::dnssd::serve_dnssd;
+use crate::dnssd::{DnssdTxt, serve_dnssd};
 use crate::handler::MyHandler;
 use gethostname::gethostname;
 use ipp::value::{IppKeyword, IppMimeMediaType};
@@ -86,6 +86,22 @@ impl MyIppService {
         } else if !media_supported.is_empty() {
             info.media_default(media_supported[0].clone());
         }
+        let has_media = |name: &str| {
+            media_supported
+                .iter()
+                .any(|x| x.name.as_deref() == Some(name))
+        };
+        let paper_max = match (
+            has_media("na_legal_8.5x14in"),
+            has_media("iso_a4_210x297mm"),
+            has_media("na_letter_8.5x11in"),
+        ) {
+            (true, true, _) => "legal-A4",
+            (true, false, _) => "na-legal",
+            (false, true, _) => "iso-a4",
+            (false, false, true) => "na-letter",
+            _ => "iso-a4",
+        };
         info.media_supported(media_supported);
         info.media_col_supported(vec![
             "media-size".try_into().unwrap(),
@@ -125,6 +141,9 @@ impl MyIppService {
         if sides_supported.is_empty() {
             sides_supported.push("one-sided".try_into()?);
         }
+        let duplex = sides_supported
+            .iter()
+            .any(|x| x.as_str().starts_with("two-sided"));
         info.sides_supported(sides_supported);
 
         let resolution_supported = all_supported_resolution_by_win(capabilities.page_resolutions());
@@ -133,32 +152,40 @@ impl MyIppService {
             info.printer_resolution_supported(resolution_supported.clone());
         }
 
-        info.urf_supported({
-            let mut r: Vec<IppKeyword> =
-                vec!["V1.4".try_into()?, "CP1".try_into()?, "W8".try_into()?];
-            if color {
-                r.push("SRGB24".try_into()?);
-            }
-            let mut urf_resolution = resolution_supported
-                .iter()
-                .map(|x| x.cross_feed.max(x.feed))
-                .collect::<Vec<_>>();
-            urf_resolution.sort_unstable();
-            urf_resolution.dedup();
-            r.push(
-                format!(
-                    "RS{}",
-                    urf_resolution
-                        .into_iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join("-")
-                )
-                .try_into()?,
-            );
-            r.push("DM1".try_into()?);
-            r
-        });
+        let mut urf_supported: Vec<IppKeyword> =
+            vec!["V1.4".try_into()?, "CP1".try_into()?, "W8".try_into()?];
+        if color {
+            urf_supported.push("SRGB24".try_into()?);
+        }
+        let mut urf_resolution = resolution_supported
+            .iter()
+            .map(|x| x.cross_feed.max(x.feed))
+            .collect::<Vec<_>>();
+        urf_resolution.sort_unstable();
+        urf_resolution.dedup();
+        if urf_resolution.is_empty() {
+            // Some drivers do not expose page resolutions via PrintCapabilities.
+            // AirPrint expects an RS entry, so use the common 600 dpi default.
+            urf_resolution.push(600);
+        }
+        urf_supported.push(
+            format!(
+                "RS{}",
+                urf_resolution
+                    .into_iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join("-")
+            )
+            .try_into()?,
+        );
+        urf_supported.push("DM1".try_into()?);
+        let urf_txt = urf_supported
+            .iter()
+            .map(|x| x.as_str().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        info.urf_supported(urf_supported);
 
         info.pwg_raster_document_resolution_supported(resolution_supported);
         info.pwg_raster_document_sheet_back(Some("normal".try_into()?));
@@ -185,9 +212,26 @@ impl MyIppService {
         ipp_service.set_basepath(device_config.basepath.as_str());
 
         if device_config.dnssd {
-            serve_dnssd(device_config, port, "ipp");
+            let product = device_config.make_and_model.clone();
+            let (usb_mfg, usb_mdl) = match product.split_once(' ') {
+                Some((mfg, mdl)) => (mfg.to_string(), mdl.to_string()),
+                None => (product.clone(), product.clone()),
+            };
+            let dnssd_txt = DnssdTxt {
+                urf: Some(urf_txt),
+                color,
+                duplex,
+                product,
+                usb_mfg,
+                usb_mdl,
+                host: host.clone(),
+                paper_max: paper_max.to_string(),
+                kind: "document,envelope".to_string(),
+                tls: server_config.tls.is_some(),
+            };
+            serve_dnssd(device_config, port, "ipp", &dnssd_txt);
             if server_config.tls.is_some() {
-                serve_dnssd(device_config, port, "ipps");
+                serve_dnssd(device_config, port, "ipps", &dnssd_txt);
             }
         }
 
